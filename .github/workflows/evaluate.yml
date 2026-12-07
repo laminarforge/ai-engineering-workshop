@@ -1,0 +1,20 @@
+name: Evaluate model changes
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    if: vars.ENABLE_WORKSHOP_EVAL == 'true'
+    runs-on: [self-hosted, ai-eval]
+    env:
+      EVAL_DATASET: ${{ vars.EVAL_DATASET }}
+      EVAL_BASELINE: ${{ vars.EVAL_BASELINE }}
+      OLLAMA_URL: ${{ vars.OLLAMA_URL }}
+      CHAT_MODEL: ${{ vars.CHAT_MODEL }}
+      JUDGE_MODEL: ${{ vars.JUDGE_MODEL }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/evaluate-update.sh

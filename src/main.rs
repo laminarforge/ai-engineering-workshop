@@ -1,0 +1,232 @@
+mod documents;
+mod evaluations;
+mod invoices;
+mod research;
+mod voice;
+
+use anyhow::{ensure, Context, Result};
+use clap::{Parser, Subcommand};
+use reqwest::blocking::Client;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Document retrieval, invoice review, research, phone scheduling and model evaluation"
+)]
+struct Args {
+    #[arg(long, env = "WORKSHOP_DB", default_value = "workshop.sqlite")]
+    db: PathBuf,
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// Index a text file or PDF. Reindexing replaces the previous version atomically.
+    Index {
+        files: Vec<PathBuf>,
+    },
+    Ask {
+        question: String,
+    },
+    Invoice {
+        file: PathBuf,
+    },
+    /// Print queued invoices and source evidence.
+    Review,
+    /// Record a human decision with a corrected JSON record when approving.
+    Decide {
+        id: i64,
+        #[arg(value_parser=["approve","reject"])]
+        decision: String,
+        #[arg(long)]
+        corrected: Option<PathBuf>,
+    },
+    Research {
+        question: String,
+    },
+    /// Evaluate a JSONL dataset. A baseline comparison returns nonzero on regression.
+    Eval {
+        dataset: PathBuf,
+        prompt: PathBuf,
+        output: PathBuf,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+    },
+    /// Open an appointment on the workshop calendar using a timestamp with a UTC offset.
+    Slot {
+        start: String,
+    },
+    /// Run the calendar API and signed Twilio webhook.
+    Serve,
+}
+
+fn setting(key: &str, default: &str) -> String {
+    env::var(key)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.into())
+}
+fn db(path: &Path) -> Result<Connection> {
+    let c = Connection::open(path)?;
+    c.busy_timeout(Duration::from_secs(5))?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    Ok(c)
+}
+struct Models {
+    client: Client,
+    url: String,
+    chat: String,
+    embed: String,
+}
+impl Models {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            client: Client::builder()
+                .timeout(Duration::from_secs(180))
+                .user_agent("ai-engineering-workshop/0.1")
+                .build()?,
+            url: setting("OLLAMA_URL", "http://localhost:11434"),
+            chat: setting("CHAT_MODEL", "qwen2.5:7b"),
+            embed: setting("EMBED_MODEL", "nomic-embed-text"),
+        })
+    }
+    fn request(&self, route: &str, body: Value) -> Result<Value> {
+        Ok(self
+            .client
+            .post(format!("{}/api/{route}", self.url.trim_end_matches('/')))
+            .json(&body)
+            .send()
+            .context("connect to Ollama")?
+            .error_for_status()?
+            .json()?)
+    }
+    fn generate(
+        &self,
+        model: &str,
+        instruction: &str,
+        input: &Value,
+        structured: bool,
+    ) -> Result<String> {
+        let mut body = json!({"model":model,"stream":false,"system":instruction,"prompt":input.to_string(),"options":{"temperature":0}});
+        if structured {
+            body["format"] = json!("json")
+        }
+        let reply = self.request("generate", body)?;
+        Ok(reply["response"]
+            .as_str()
+            .context("missing model response")?
+            .to_owned())
+    }
+    fn structured(&self, prompt: &str, input: Value) -> Result<Value> {
+        Ok(serde_json::from_str(
+            &self.generate(&self.chat, prompt, &input, true)?,
+        )?)
+    }
+    fn vector(&self, input: &str) -> Result<Vec<f64>> {
+        let reply = self.request(
+            "embed",
+            json!({"model":self.embed,"input":input,"truncate":false}),
+        )?;
+        let v: Vec<f64> = serde_json::from_value(reply["embeddings"][0].clone())?;
+        ensure!(
+            !v.is_empty() && v.iter().all(|x| x.is_finite()),
+            "invalid embedding"
+        );
+        Ok(v)
+    }
+}
+
+fn command_output(cmd: &mut Command) -> Result<String> {
+    let result = cmd
+        .output()
+        .with_context(|| format!("run {:?}", cmd.get_program()))?;
+    ensure!(
+        result.status.success(),
+        "{}: {}",
+        cmd.get_program().to_string_lossy(),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(String::from_utf8(result.stdout)?)
+}
+fn pages(path: &Path) -> Result<Vec<String>> {
+    let file = path.canonicalize()?;
+    let ext = file
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "pdf" => {
+            let raw = command_output(Command::new("pdftotext").arg("-layout").arg(&file).arg("-"))?;
+            let tmp = tempfile::tempdir()?;
+            let mut result = Vec::new();
+            for (index, page) in raw
+                .strip_suffix('\x0c')
+                .unwrap_or(&raw)
+                .split('\x0c')
+                .enumerate()
+            {
+                if !page.trim().is_empty() {
+                    result.push(page.into());
+                    continue;
+                }
+                let n = (index + 1).to_string();
+                let prefix = tmp.path().join("page");
+                command_output(
+                    Command::new("pdftoppm")
+                        .args(["-f", &n, "-l", &n, "-singlefile", "-r", "240", "-png"])
+                        .arg(&file)
+                        .arg(&prefix),
+                )?;
+                result.push(ocr(&prefix.with_extension("png"))?);
+            }
+            Ok(result)
+        }
+        "png" | "jpg" | "jpeg" | "tiff" | "tif" => Ok(vec![ocr(&file)?]),
+        "txt" | "md" => Ok(vec![std::fs::read_to_string(file)?]),
+        _ => anyhow::bail!("expected PDF, text, Markdown, PNG, JPEG or TIFF"),
+    }
+}
+fn ocr(file: &Path) -> Result<String> {
+    command_output(Command::new("tesseract").arg(file).arg("stdout"))
+}
+fn print(value: Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+fn main() -> Result<()> {
+    let a = Args::parse();
+    if matches!(a.action, Action::Serve) {
+        return voice::serve(a.db);
+    }
+    let mut c = db(&a.db)?;
+    let m = Models::new()?;
+    match a.action {
+        Action::Index { files } => documents::index(&mut c, &m, &files),
+        Action::Ask { question } => print(documents::ask(&c, &m, &question)?),
+        Action::Invoice { file } => print(invoices::ingest(&c, &m, &file)?),
+        Action::Review => print(invoices::review(&c)?),
+        Action::Decide {
+            id,
+            decision,
+            corrected,
+        } => invoices::decide(&c, id, &decision, corrected.as_deref()),
+        Action::Research { question } => print(research::report(&m, &question)?),
+        Action::Eval {
+            dataset,
+            prompt,
+            output,
+            baseline,
+        } => evaluations::run(&m, &dataset, &prompt, &output, baseline.as_deref()),
+        Action::Slot { start } => voice::add(&c, &start),
+        Action::Serve => unreachable!(),
+    }
+}
