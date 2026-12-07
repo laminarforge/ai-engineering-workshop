@@ -19,8 +19,10 @@ export CALENDAR_TOKEN_FILE="$scratch/calendar.key" TWILIO_AUTH_TOKEN_FILE="$scra
 openssl rand -hex 32 > "$CALENDAR_TOKEN_FILE"
 openssl rand -hex 32 > "$TWILIO_AUTH_TOKEN_FILE"
 { printf 'Authorization: Bearer '; cat "$CALENDAR_TOKEN_FILE"; } > "$scratch/header"
+"$binary" --db "$scratch/operator.sqlite" review >/dev/null
+"$binary" --db "$scratch/operator.sqlite" export-calendar "$scratch/calendar.sqlite"
 export LISTEN=127.0.0.1:0 CALENDAR_LISTEN=127.0.0.1:0 PUBLIC_URL=https://localhost
-"$binary" --db "$scratch/calendar.sqlite" serve 2>"$scratch/service.log" &
+"$binary" --db "$scratch/calendar.sqlite" serve --isolated-store 2>"$scratch/service.log" &
 pid=$!
 tries=0
 until jq -e 'select(.event == "listeners_bound")' "$scratch/service.log" | grep -q listeners_bound; do

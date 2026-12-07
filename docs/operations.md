@@ -29,6 +29,8 @@ operations-assistant ask 'When can a customer request a refund?'
 
 PDF page numbers count from the first physical page. Pages without a text layer pass through OCR. Plain text files count as a single page. Each file is split into overlapping passages and replaced in a single transaction. Retrieval scans the stored vectors and keeps the six closest passages. This design suits a local collection and keeps the cited text alongside its vector. Each candidate claim also goes through an evidence-support check using its exact quote. If no claim passes both checks, the answer reports insufficient evidence. A matched quote establishes provenance. Read it to assess the interpretation.
 
+For a public voice deployment on Linux, use the [dedicated service identity and migration procedure](voice-isolation.md). The following commands also support a local combined store.
+
 ## Take phone appointments
 
 Add each bookable start time to the calendar. Supply a future ISO timestamp with an offset. The receptionist reads times back in UTC.

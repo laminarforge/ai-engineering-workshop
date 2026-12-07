@@ -32,6 +32,7 @@ pub fn add(c: &Connection, s: &str) -> Result<()> {
 #[derive(Clone)]
 struct App {
     db: PathBuf,
+    access: store::Access,
     public: String,
     account_sid: Option<String>,
     destination: Option<String>,
@@ -49,7 +50,7 @@ struct Booking {
 }
 async fn slots(State(a): State<App>, h: HeaderMap) -> Result<Json<Vec<String>>, StatusCode> {
     authorize(&h, &a)?;
-    let c = db(&a.db).map_err(internal)?;
+    let c = store::open(&a.db, a.access).map_err(internal)?;
     let mut stmt = c
         .prepare(
             "SELECT start FROM slots WHERE booked_call IS NULL AND start>? ORDER BY start LIMIT 3",
@@ -83,7 +84,7 @@ async fn book(
     Json(b): Json<Booking>,
 ) -> Result<Json<String>, StatusCode> {
     authorize(&h, &a)?;
-    let mut c = db(&a.db).map_err(internal)?;
+    let mut c = store::open(&a.db, a.access).map_err(internal)?;
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(internal)?;
@@ -218,7 +219,9 @@ async fn webhook(
     mac.update(b"caller-quota:");
     mac.update(f.get("From").map(String::as_bytes).unwrap_or(b"unknown"));
     let caller_key = mac.finalize().into_bytes();
-    match db(&a.db).and_then(|mut c| a.limits.admit(&mut c, sid, &caller_key, initial)) {
+    match store::open(&a.db, a.access)
+        .and_then(|mut c| a.limits.admit(&mut c, sid, &caller_key, initial))
+    {
         Ok(true) => {}
         Ok(false) => return end_call(initial),
         Err(e) => {
@@ -245,7 +248,7 @@ async fn interpret_choice(a: &App, sid: &str, offers: &[String], utterance: &str
         return None;
     }
     let _permit = a.limits.model_slot.try_acquire().ok()?;
-    if !db(&a.db)
+    if !store::open(&a.db, a.access)
         .and_then(|mut c| a.limits.reserve_model(&mut c, sid))
         .unwrap_or(false)
     {
@@ -280,7 +283,7 @@ async fn conversation(
     sid: &str,
     input: &str,
 ) -> Result<Response> {
-    let c = db(&a.db)?;
+    let c = store::open(&a.db, a.access)?;
     let booked: Option<String> = c
         .query_row("SELECT start FROM slots WHERE booked_call=?", [sid], |r| {
             r.get(0)
@@ -422,7 +425,7 @@ fn optional_binding(name: &str) -> Result<Option<String>> {
         .transpose()
 }
 
-pub fn serve(path: PathBuf) -> Result<()> {
+pub fn serve(path: PathBuf, isolated_store: bool) -> Result<()> {
     let addr = setting("LISTEN", "127.0.0.1:8080");
     let private: SocketAddr = setting("CALENDAR_LISTEN", "127.0.0.1:8081")
         .parse()
@@ -469,7 +472,12 @@ pub fn serve(path: PathBuf) -> Result<()> {
         token.len() >= 32,
         "CALENDAR_TOKEN must contain at least 32 bytes"
     );
-    db(&path)?;
+    let access = if isolated_store {
+        store::Access::Isolated
+    } else {
+        store::Access::Calendar
+    };
+    store::open(&path, access)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let calendar_listener = tokio::net::TcpListener::bind(private)
             .await
@@ -481,6 +489,7 @@ pub fn serve(path: PathBuf) -> Result<()> {
         let model_url = if limits.models > 0 { Some(model_endpoint()?) } else { None };
         let app = App {
             db: path,
+            access,
             limits,
             model_url,
             account_sid,

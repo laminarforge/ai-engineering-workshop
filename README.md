@@ -1,6 +1,6 @@
 # Operations Assistant
 
-Operations Assistant helps an operator answer questions from internal documents, process incoming invoices, compare published sources, and book appointments by phone. It runs as a Rust command-line application with a long-running voice service. The default deployment uses a local Ollama model and a SQLite database for one operator and one calendar.
+Operations Assistant helps an operator answer questions from internal documents, process incoming invoices, compare published sources, and book appointments by phone. It runs as a Rust command-line application with a long-running voice service. The local CLI can use a combined SQLite database. The Linux service profile puts operator records and phone bookings under separate OS accounts and in separate files.
 
 ## What the system returns
 
@@ -17,20 +17,25 @@ Operations Assistant helps an operator answer questions from internal documents,
 ```mermaid
 flowchart LR
     Operator --> CLI["Rust CLI"]
-    CLI -->|documents, invoices, appointment slots| DB[(SQLite)]
+    CLI -->|documents and invoices| DB[(Operator store)]
+    Admin[Calendar administrator] -->|appointment slots| Schedule[(Calendar store)]
     CLI -->|inference and embeddings| Model[Ollama]
     CLI -->|research queries| Sources[Public search providers]
     CLI -->|evaluation results| Report[JSON report]
     Caller --> Twilio -->|signed webhook| Voice[Voice listener]
     Voice -->|optional spoken-choice inference| Model
     Voice -->|confirmed booking| Calendar[Loopback calendar API]
-    Calendar -->|write transaction| DB
-    Voice -->|call state| DB
+    Calendar -->|write transaction| Schedule
+    Voice -->|call state and usage| Schedule
 ```
 
-The CLI opens the database directly. The voice service exposes a webhook listener for Twilio and a separate loopback listener for the bearer-authenticated calendar API. The model can optional spoken-choice inference. Booking still requires the caller to confirm the specific time, and the calendar checks availability inside the write transaction.
+The CLI opens the database directly. The voice service exposes a webhook listener for Twilio and a separate loopback listener for the bearer-authenticated calendar API. The voice model can interpret a spoken choice when the operator enables an inference budget. Booking still requires the caller to confirm the specific time, and the calendar checks availability inside the write transaction.
 
-A lost response is a useful example of why the transaction matters. If the caller confirms again after the first request committed, the calendar looks up the call ID and returns the original reservation. A different caller requesting the occupied slot receives HTTP 409. The [booking handler](src/voice.rs) and [SQLite schema](src/schema.sql) implement that behavior. The [security model](SECURITY.md) records the observed results and deployment boundaries.
+A lost response is a useful example of why the transaction matters. If the caller confirms again after the first request committed, the calendar looks up the call ID and returns the original reservation. A different caller requesting the occupied slot receives HTTP 409. The [booking handler](src/voice.rs) and [calendar schema](src/calendar.sql) implement that behavior. The [security model](SECURITY.md) records the observed results and deployment boundaries.
+
+## Isolating the public service
+
+A signed webhook establishes who sent a request. It cannot protect stored invoices if the process handling that request runs as their owner. The [Linux service profile](docs/voice-isolation.md) gives the webhook its own OS account, a calendar-only database and two service credentials. The same document shows the result of running the compiled application as two Unix identities and the access a compromised voice process would still retain.
 
 ## Run locally
 

@@ -2,6 +2,7 @@ mod documents;
 mod evaluations;
 mod invoices;
 mod research;
+mod store;
 mod voice;
 mod voice_limits;
 
@@ -67,7 +68,15 @@ enum Action {
         start: String,
     },
     /// Run the calendar API and signed Twilio webhook.
-    Serve,
+    Serve {
+        /// Require a dedicated calendar database; refuse a combined operator store.
+        #[arg(long)]
+        isolated_store: bool,
+    },
+    /// Copy booking and quota state to a new dedicated calendar database.
+    ExportCalendar {
+        destination: PathBuf,
+    },
 }
 
 fn setting(key: &str, default: &str) -> String {
@@ -75,17 +84,6 @@ fn setting(key: &str, default: &str) -> String {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| default.into())
-}
-fn db(path: &Path) -> Result<Connection> {
-    use rusqlite::OpenFlags;
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let c = Connection::open_with_flags(path, flags)?;
-    c.busy_timeout(Duration::from_secs(5))?;
-    c.execute_batch(include_str!("schema.sql"))?;
-    Ok(c)
 }
 /// Allow a private local daemon or an explicitly configured TLS endpoint.
 fn model_endpoint() -> Result<reqwest::Url> {
@@ -263,10 +261,17 @@ fn main() -> Result<()> {
                     current
                 }
             });
-    if matches!(a.action, Action::Serve) {
-        return voice::serve(database);
+    match &a.action {
+        Action::Serve { isolated_store } => return voice::serve(database, *isolated_store),
+        Action::ExportCalendar { destination } => {
+            return store::export_calendar(&database, destination)
+        }
+        Action::Slot { start } => {
+            return voice::add(&store::open(&database, store::Access::Calendar)?, start)
+        }
+        _ => {}
     }
-    let mut c = db(&database)?;
+    let mut c = store::open(&database, store::Access::Operator)?;
     let m = Models::new()?;
     match a.action {
         Action::Index { files } => documents::index(&mut c, &m, &files),
@@ -285,7 +290,8 @@ fn main() -> Result<()> {
             output,
             baseline,
         } => evaluations::run(&m, &dataset, &prompt, &output, baseline.as_deref()),
-        Action::Slot { start } => voice::add(&c, &start),
-        Action::Serve => unreachable!(),
+        Action::Slot { .. } | Action::Serve { .. } | Action::ExportCalendar { .. } => {
+            unreachable!()
+        }
     }
 }

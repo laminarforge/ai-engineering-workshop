@@ -1,6 +1,6 @@
 # Security model
 
-The supported deployment serves one operator and one calendar. A person who can open the SQLite file can read the appointment state, invoice text and document passages. Run separate instances with separate OS identities, storage and credentials for unrelated customers.
+The supported deployment serves one operator and one calendar. In combined-store mode a person who can open the SQLite file can read appointment state, invoice text and document passages. The [Linux isolation profile](docs/voice-isolation.md) separates those files and their owners. Run separate instances with separate OS identities, storage and credentials for unrelated customers.
 
 | Boundary | Enforced control | Operator responsibility |
 | --- | --- | --- |

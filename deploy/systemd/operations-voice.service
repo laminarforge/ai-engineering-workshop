@@ -1,0 +1,47 @@
+[Unit]
+Description=Operations Assistant voice and calendar service
+After=network.target
+
+[Service]
+Type=exec
+User=operations-voice
+Group=operations-voice
+ExecStart=/usr/local/bin/operations-assistant --db /var/lib/operations-voice/calendar.sqlite serve --isolated-store
+StateDirectory=operations-voice
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/operations-voice
+EnvironmentFile=/etc/operations-voice/service.env
+Environment=TOKIO_WORKER_THREADS=4 LISTEN=127.0.0.1:8080 CALENDAR_LISTEN=127.0.0.1:8081 VOICE_MODEL_REQUESTS_PER_DAY=0
+LoadCredential=twilio:/etc/operations-voice/twilio.token
+LoadCredential=calendar:/etc/operations-voice/calendar.token
+Environment=TWILIO_AUTH_TOKEN_FILE=%d/twilio CALENDAR_TOKEN_FILE=%d/calendar
+
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/var/lib/operations-operator
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+MemoryMax=256M
+TasksMax=64
+LimitNOFILE=512
+LimitCORE=0
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
