@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 const FIELDS: [&str; 7] = [
     "vendor",
     "number",
@@ -36,15 +36,66 @@ fn validate(record: &Value) -> Vec<String> {
     }
     issues
 }
+fn saved(c: &Connection, source: &str, body: &str) -> Result<Option<Value>> {
+    let row = c.query_row(
+        "SELECT id,status,COALESCE(decision_record,extracted),reasons FROM invoices WHERE source=? AND body=?",
+        params![source, body],
+        |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)),
+    ).optional()?;
+    row.map(|(id,status,record,flags)| Ok(json!({"id":id,"status":status,
+        "record":serde_json::from_str::<Value>(&record)?,"flags":serde_json::from_str::<Value>(&flags)?}))).transpose()
+}
+
+// Require an exact monetary token. Comparing integers avoids rounding and
+// prevents a total such as 10.00 from matching the substring of 110.00.
+fn supports_amount(quote: &str, cents: u64) -> bool {
+    quote
+        .split(|ch: char| !ch.is_ascii_digit() && !matches!(ch, '.' | ',' | '-'))
+        .any(|token| {
+            let cleaned = token.trim_end_matches(['.', ',']).replace(',', "");
+            let (whole, fraction) = cleaned.split_once('.').unwrap_or((&cleaned, ""));
+            let Ok(whole) = whole.parse::<u64>() else {
+                return false;
+            };
+            let fraction = match fraction.len() {
+                0 => 0,
+                1 => match fraction.parse::<u64>() {
+                    Ok(n) => n * 10,
+                    Err(_) => return false,
+                },
+                2 => match fraction.parse::<u64>() {
+                    Ok(n) => n,
+                    Err(_) => return false,
+                },
+                _ => return false,
+            };
+            whole.checked_mul(100).and_then(|n| n.checked_add(fraction)) == Some(cents)
+        })
+}
+
 pub fn ingest(c: &Connection, m: &Models, path: &Path) -> Result<Value> {
     let body = pages(path)?.join("\n");
     ensure!(!body.trim().is_empty(), "empty invoice");
     let source = path.canonicalize()?.to_string_lossy().into_owned();
-    let record = m.structured(
+    if let Some(previous) = saved(c, &source, &body)? {
+        return Ok(previous);
+    }
+    let raw = m.generate(
+        &m.chat,
         include_str!("../_prompts/invoice.txt"),
-        json!({"document":body}),
+        &json!({"document":body}),
+        true,
     )?;
-    let mut issues = validate(&record);
+    let (record, mut issues) = match serde_json::from_str::<Value>(&raw) {
+        Ok(value) if value.is_object() => {
+            let issues = validate(&value);
+            (value, issues)
+        }
+        _ => (
+            json!({"unparsed_output":raw}),
+            vec!["model returned an invalid invoice record".into()],
+        ),
+    };
     if !record["uncertain"].as_array().is_some_and(|v| v.is_empty()) {
         issues.push("extractor reported uncertainty or omitted assessment".into())
     }
@@ -52,6 +103,16 @@ pub fn ingest(c: &Connection, m: &Models, path: &Path) -> Result<Value> {
         let quote = record["evidence"][f].as_str().unwrap_or("").trim();
         if quote.is_empty() || !body.contains(quote) {
             issues.push(format!("missing source evidence for {f}"))
+        } else if let Some(amount) = record[f].as_u64() {
+            if f.ends_with("_cents") && !supports_amount(quote, amount) {
+                issues.push(format!("source amount differs for {f}"));
+            }
+        } else if matches!(f, "vendor" | "number")
+            && !quote
+                .to_lowercase()
+                .contains(&record[f].as_str().unwrap_or("").to_lowercase())
+        {
+            issues.push(format!("source value differs for {f}"))
         }
     }
     let status = if issues.is_empty() {
@@ -60,14 +121,7 @@ pub fn ingest(c: &Connection, m: &Models, path: &Path) -> Result<Value> {
         "review"
     };
     c.execute("INSERT INTO invoices(source,body,extracted,reasons,status) VALUES(?,?,?,?,?) ON CONFLICT(source,body) DO NOTHING",params![source,body,record.to_string(),json!(issues).to_string(),status])?;
-    let (id, state, saved, reasons): (i64, String, String, String) = c.query_row(
-        "SELECT id,status,COALESCE(decision_record,extracted),reasons FROM invoices WHERE source=? AND body=?",
-        params![source, body],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
-    Ok(
-        json!({"id":id,"status":state,"record":serde_json::from_str::<Value>(&saved)?,"flags":serde_json::from_str::<Value>(&reasons)?}),
-    )
+    saved(c, &source, &body)?.context("invoice record missing after insert")
 }
 pub fn review(c: &Connection) -> Result<Value> {
     let mut stmt = c.prepare(

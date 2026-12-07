@@ -30,7 +30,7 @@ ai-workshop index policy.pdf handbook.md
 ai-workshop ask 'When can a customer request a refund?'
 ```
 
-PDF page numbers count from the first physical page. Pages without a text layer pass through OCR. Plain text files count as a single page. Each file is split into overlapping passages and replaced in a single transaction. Retrieval scans the stored vectors and keeps the six closest passages. This design suits a local collection and keeps the cited text alongside its vector. If no generated claim has a matching source quote, the answer reports insufficient evidence. A matched quote establishes provenance. Read it to assess the interpretation.
+PDF page numbers count from the first physical page. Pages without a text layer pass through OCR. Plain text files count as a single page. Each file is split into overlapping passages and replaced in a single transaction. Retrieval scans the stored vectors and keeps the six closest passages. This design suits a local collection and keeps the cited text alongside its vector. Each candidate claim also goes through an evidence-support check using its exact quote. If no claim passes both checks, the answer reports insufficient evidence. A matched quote establishes provenance. Read it to assess the interpretation.
 
 ## Take phone appointments
 
@@ -66,7 +66,7 @@ ai-workshop decide 1 approve --corrected corrected.json
 
 The first command returns an ID, the extracted record, status and validation flags. Review displays the original text, extracted values and reasons. A corrected JSON object needs `vendor`, `number`, `date` (YYYY-MM-DD), `currency`, `subtotal_cents`, `tax_cents` and `total_cents`. The original extraction and human decision are both retained. To reject an item, use `ai-workshop decide ID reject`.
 
-Automatic validation covers nonnegative, two-decimal invoices in USD, EUR, GBP, CAD, AUD, NZD and CHF whose subtotal plus tax equals the total. Missing evidence, arithmetic discrepancies and model-reported uncertainty route the item to review. Submit a folder of invoices by invoking the invoice command once per file. Passing the same path and extracted source text again preserves the recorded decision.
+Automatic validation covers nonnegative, two-decimal invoices in USD, EUR, GBP, CAD, AUD, NZD and CHF whose subtotal plus tax equals the total. Missing evidence, mismatched quoted amounts, malformed extractions, arithmetic discrepancies and model-reported uncertainty route the item to review. Submit a folder of invoices by invoking the invoice command once per file. Passing the same path and extracted source text again preserves the recorded decision.
 
 ## Research a question
 

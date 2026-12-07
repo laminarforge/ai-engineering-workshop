@@ -157,7 +157,7 @@ async fn webhook(
         .or(f.get("SpeechResult"))
         .map(|s| s.trim().trim_end_matches(['.', '!', '?']).to_lowercase())
         .unwrap_or_default();
-    match conversation(&a, uri.path(), sid, &input).await {
+    match conversation(&a, uri.path(), uri.query(), sid, &input).await {
         Ok(r) => r,
         Err(e) => {
             eprintln!("voice request failed: {e}");
@@ -191,7 +191,13 @@ async fn interpret_choice(a: &App, offers: &[String], utterance: &str) -> Option
         .ok()?
         .checked_sub(1)
 }
-async fn conversation(a: &App, path: &str, sid: &str, input: &str) -> Result<Response> {
+async fn conversation(
+    a: &App,
+    path: &str,
+    query: Option<&str>,
+    sid: &str,
+    input: &str,
+) -> Result<Response> {
     let c = db(&a.db)?;
     let booked: Option<String> = c
         .query_row("SELECT start FROM slots WHERE booked_call=?", [sid], |r| {
@@ -205,9 +211,20 @@ async fn conversation(a: &App, path: &str, sid: &str, input: &str) -> Result<Res
         ));
     }
     if matches!(input, "cancel" | "stop" | "goodbye") {
+        c.execute("DELETE FROM calls WHERE sid=?", [sid])?;
         return Ok(xml("Goodbye.", None));
     }
-    if path == "/voice" || input == "repeat" || input == "start over" {
+    if input.is_empty() && path != "/voice" {
+        return Ok(xml(
+            "I did not hear a response. Please call again when you are ready.",
+            None,
+        ));
+    }
+    if path == "/voice"
+        || input == "repeat"
+        || input == "start over"
+        || (path == "/voice/confirm" && input == "no")
+    {
         let offers: Vec<String> = a
             .http
             .get(format!("{}/calendar/slots", a.calendar))
@@ -249,21 +266,33 @@ async fn conversation(a: &App, path: &str, sid: &str, input: &str) -> Result<Res
             ));
         };
         c.execute("UPDATE calls SET pending=? WHERE sid=?", params![s, sid])?;
+        let action = format!(
+            "/voice/confirm?slot={}",
+            DateTime::parse_from_rfc3339(s)?.timestamp()
+        );
         return Ok(xml(
             &format!(
                 "Book {}? Say yes or press one to confirm. Say cancel to end.",
                 say(s)?
             ),
-            Some("/voice/confirm"),
-        ));
-    }
-    if !matches!(input, "yes" | "yes please" | "confirm" | "1") {
-        return Ok(xml(
-            "Say yes to book, repeat for other times, or cancel.",
-            Some("/voice/confirm"),
+            Some(&action),
         ));
     }
     let start = pending.context("no slot selected")?;
+    let expected = format!("slot={}", DateTime::parse_from_rfc3339(&start)?.timestamp());
+    if query != Some(expected.as_str()) {
+        return Ok(xml(
+            "That selection has changed. Say repeat to hear current availability.",
+            Some("/voice/pick"),
+        ));
+    }
+    let action = format!("/voice/confirm?{expected}");
+    if !matches!(input, "yes" | "yes please" | "confirm" | "1") {
+        return Ok(xml(
+            "Say yes to book, repeat for other times, or cancel.",
+            Some(&action),
+        ));
+    }
     let response = a
         .http
         .post(format!("{}/calendar/book", a.calendar))

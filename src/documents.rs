@@ -76,6 +76,11 @@ pub fn ask(c: &Connection, m: &Models, q: &str) -> Result<Value> {
             && src["body"].as_str().unwrap_or("").contains(quote)
             && claim["text"].is_string()
         {
+            let supported = m.structured(include_str!("../_prompts/verify.txt"),
+                json!({"kind":"document answer","question":q,"claim":claim["text"],"evidence":[{"quote":quote}]}))?;
+            if supported["supported"] != true {
+                continue;
+            }
             claims.push(
                 json!({"answer":claim["text"],"file":src["file"],"page":src["page"],"quote":quote}),
             );
