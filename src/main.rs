@@ -87,9 +87,33 @@ fn db(path: &Path) -> Result<Connection> {
     c.execute_batch(include_str!("schema.sql"))?;
     Ok(c)
 }
+/// Allow a private local daemon or an explicitly configured TLS endpoint.
+fn model_endpoint() -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(&setting("OLLAMA_URL", "http://localhost:11434"))
+        .context("invalid OLLAMA_URL")?;
+    let host = url.host_str().context("OLLAMA_URL needs a host")?;
+    let local = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "OLLAMA_URL must omit credentials, query and fragment"
+    );
+    ensure!(
+        url.scheme() == "https" || (local && url.scheme() == "http"),
+        "remote Ollama endpoints require HTTPS"
+    );
+    Ok(url)
+}
+
 struct Models {
     client: Client,
-    url: String,
+    inference: Client,
     chat: String,
     embed: String,
 }
@@ -100,20 +124,31 @@ impl Models {
                 .timeout(Duration::from_secs(180))
                 .user_agent("operations-assistant/0.1")
                 .build()?,
-            url: setting("OLLAMA_URL", "http://localhost:11434"),
+            inference: Client::builder()
+                .timeout(Duration::from_secs(180))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
             chat: setting("CHAT_MODEL", "qwen2.5:7b"),
             embed: setting("EMBED_MODEL", "nomic-embed-text"),
         })
     }
     fn request(&self, route: &str, body: Value) -> Result<Value> {
-        Ok(self
-            .client
-            .post(format!("{}/api/{route}", self.url.trim_end_matches('/')))
+        let response = self
+            .inference
+            .post(format!(
+                "{}/api/{route}",
+                model_endpoint()?.as_str().trim_end_matches('/')
+            ))
             .json(&body)
             .send()
-            .context("connect to Ollama")?
-            .error_for_status()?
-            .json()?)
+            .context("connect to Ollama")?;
+        ensure!(
+            response.status().is_success(),
+            "Ollama returned {}",
+            response.status()
+        );
+        Ok(response.json()?)
     }
     fn generate(
         &self,

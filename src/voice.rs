@@ -33,11 +33,14 @@ pub fn add(c: &Connection, s: &str) -> Result<()> {
 struct App {
     db: PathBuf,
     public: String,
+    account_sid: Option<String>,
+    destination: Option<String>,
     secret: String,
     calendar: String,
     token: String,
     http: reqwest::Client,
     limits: Arc<Limits>,
+    model_url: Option<reqwest::Url>,
 }
 #[derive(Serialize, Deserialize)]
 struct Booking {
@@ -186,9 +189,25 @@ async fn webhook(
     State(a): State<App>,
     OriginalUri(uri): OriginalUri,
     h: HeaderMap,
-    Form(f): Form<BTreeMap<String, String>>,
+    Form(fields): Form<Vec<(String, String)>>,
 ) -> Response {
-    if !signed(&a, &uri.to_string(), &h, &f) {
+    let mut f = BTreeMap::new();
+    for (key, value) in fields {
+        if f.insert(key, value).is_some() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    }
+    if h.get_all("X-Twilio-Signature").iter().count() != 1 || !signed(&a, &uri.to_string(), &h, &f)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if a.account_sid
+        .as_ref()
+        .is_some_and(|id| f.get("AccountSid") != Some(id))
+        || a.destination
+            .as_ref()
+            .is_some_and(|to| f.get("To") != Some(to))
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(sid) = f.get("CallSid") else {
@@ -234,7 +253,7 @@ async fn interpret_choice(a: &App, sid: &str, offers: &[String], utterance: &str
     }
     let endpoint = format!(
         "{}/api/generate",
-        setting("OLLAMA_URL", "http://localhost:11434").trim_end_matches('/')
+        a.model_url.as_ref()?.as_str().trim_end_matches('/')
     );
     let payload = json!({"model":setting("CHAT_MODEL","qwen2.5:7b"),"system":include_str!("../_prompts/slot.txt"),"prompt":json!({"offers":offers,"utterance":utterance}).to_string(),"stream":false,"format":"json","options":{"temperature":0,"num_ctx":1024,"num_predict":16}});
     let response: Value = a
@@ -393,6 +412,16 @@ fn credential(name: &str) -> Result<String> {
     Ok(secret)
 }
 
+fn optional_binding(name: &str) -> Result<Option<String>> {
+    env::var_os(name)
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{name} must be valid UTF-8"))
+        })
+        .transpose()
+}
+
 pub fn serve(path: PathBuf) -> Result<()> {
     let addr = setting("LISTEN", "127.0.0.1:8080");
     let private: SocketAddr = setting("CALENDAR_LISTEN", "127.0.0.1:8081")
@@ -416,6 +445,24 @@ pub fn serve(path: PathBuf) -> Result<()> {
             && public.fragment().is_none(),
         "PUBLIC_URL must be an HTTPS origin without credentials, path, query or fragment"
     );
+    let account_sid = optional_binding("TWILIO_EXPECTED_ACCOUNT_SID")?;
+    if let Some(sid) = &account_sid {
+        ensure!(
+            sid.strip_prefix("AC")
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+            "TWILIO_EXPECTED_ACCOUNT_SID must be an account SID"
+        );
+    }
+    let destination = optional_binding("TWILIO_EXPECTED_TO")?;
+    if let Some(to) = &destination {
+        ensure!(
+            to.strip_prefix('+')
+                .is_some_and(|n| (1..=15).contains(&n.len())
+                    && !n.starts_with('0')
+                    && n.bytes().all(|b| b.is_ascii_digit())),
+            "TWILIO_EXPECTED_TO must be an E.164 phone number"
+        );
+    }
     let token = credential("CALENDAR_TOKEN")?;
     let secret = credential("TWILIO_AUTH_TOKEN")?;
     ensure!(
@@ -430,9 +477,14 @@ pub fn serve(path: PathBuf) -> Result<()> {
         let voice_listener = tokio::net::TcpListener::bind(addr)
             .await
             .context("bind voice webhook")?;
+        let limits = Arc::new(Limits::load()?);
+        let model_url = if limits.models > 0 { Some(model_endpoint()?) } else { None };
         let app = App {
             db: path,
-            limits:Arc::new(Limits::load()?),
+            limits,
+            model_url,
+            account_sid,
+            destination,
             public: public.origin().ascii_serialization(),
             secret,
             token,
@@ -458,8 +510,47 @@ pub fn serve(path: PathBuf) -> Result<()> {
         eprintln!("{}",json!({"event":"listeners_bound","voice":voice_listener.local_addr()?.to_string(),"calendar":calendar_listener.local_addr()?.to_string()}));
         tokio::try_join!(
             async { axum::serve(calendar_listener, calendar).await },
-            async { axum::serve(voice_listener, voice).await }
+            serve_webhooks(voice_listener, voice)
         )?;
         Ok(())
     })
+}
+
+/// Bound accepted sockets before a request reaches Axum's body and rate limits.
+async fn serve_webhooks(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
+    use hyper::server::conn::http1;
+    use hyper_util::{
+        rt::{TokioIo, TokioTimer},
+        service::TowerToHyperService,
+    };
+    let capacity = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut protocol = http1::Builder::new();
+    protocol
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5))
+        .max_header_size(16 * 1024)
+        .max_headers(64)
+        .keep_alive(false);
+    loop {
+        let permit = capacity
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("private semaphore stays open");
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+        let connection = protocol.serve_connection(
+            TokioIo::new(stream),
+            TowerToHyperService::new(router.clone()),
+        );
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = tokio::time::timeout(Duration::from_secs(20), connection).await;
+        });
+    }
 }

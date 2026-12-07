@@ -3,27 +3,6 @@
 version = 4
 
 [[package]]
-name = "operations-assistant"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "clap",
- "hmac",
- "jiff",
- "libc",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "subtle",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1002,6 +981,29 @@ dependencies = [
  "libc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "operations-assistant"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "hmac",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "libc",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "subtle",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

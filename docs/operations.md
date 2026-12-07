@@ -43,6 +43,8 @@ Set these variables before starting the service.
 
 | Variable | Value |
 | --- | --- |
+| `TWILIO_EXPECTED_ACCOUNT_SID` | Optional signed account binding. Set this to the account that owns the incoming number. |
+| `TWILIO_EXPECTED_TO` | Optional destination binding for a single Twilio number in E.164 format. |
 | `PUBLIC_URL` | Exact external HTTPS origin used by Twilio, without a path |
 | `TWILIO_AUTH_TOKEN` | The account auth token for webhook signature validation |
 | `CALENDAR_TOKEN` | Random calendar API token, at least 32 bytes |
@@ -51,7 +53,7 @@ Set these variables before starting the service.
 
 The service also accepts `TWILIO_AUTH_TOKEN_FILE` and `CALENDAR_TOKEN_FILE` for mounted secrets. Set exactly one source per credential. If upgrading, remove `CALENDAR_URL` and point internal calendar clients at the new socket.
 
-Forward HTTPS requests for `/voice`, `/voice/pick` and `/voice/confirm` to the service. Set a Twilio phone number's incoming voice webhook to POST to `PUBLIC_URL/voice`. The public listener only registers voice routes. Twilio provides speech recognition, speech synthesis and keypad input. Numbered choices work directly. Set a positive inference budget to let Ollama interpret a request such as “the Tuesday afternoon one” against the available times. The caller must explicitly confirm the selected appointment. Suggested acceptance check: call the number, interrupt the options with “one”, confirm, then call again and listen for the remaining availability.
+Forward HTTPS requests for `/voice`, `/voice/pick` and `/voice/confirm` to the service. Set a Twilio phone number's incoming voice webhook to POST to `PUBLIC_URL/voice`. The public listener speaks HTTP/1.1 to the reverse proxy and closes the connection after each response. Set the proxy upstream protocol accordingly. The public listener only registers voice routes. Twilio provides speech recognition, speech synthesis and keypad input. Numbered choices work directly. Set a positive inference budget to let Ollama interpret a request such as “the Tuesday afternoon one” against the available times. The caller must explicitly confirm the selected appointment. Suggested acceptance check: call the number, interrupt the options with “one”, confirm, then call again and listen for the remaining availability.
 
 The voice handler calls `GET /calendar/slots` and `POST /calendar/book` with bearer authentication. The calendar is maintained by this program. Booking takes a write transaction, handles a competing booking and returns the original confirmation when the same call retries. Appointments are identified by start time and Twilio call SID.
 
@@ -119,7 +121,7 @@ docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --tm
   operations-assistant serve
 ```
 
-Supply the voice configuration above in the private environment file, and terminate TLS at the reverse proxy. CLI containers that use models need an `OLLAMA_URL` reachable from inside the container. Mount input documents read-only and persist the database volume across invocations.
+Supply the voice configuration above in the private environment file, and terminate TLS at the reverse proxy. Model requests accept HTTP on loopback and require HTTPS for a remote host, including a separate container addressed by service name. The inference client bypasses environment proxies and does not follow redirects. Use a trusted TLS endpoint for remote inference. To prevent a signed-in daemon from forwarding inference to the cloud, set `OLLAMA_NO_CLOUD=1` on the **Ollama service** and verify its startup log reports cloud disabled. The GitHub evaluation workflow sets this directly on its service container. [Ollama local-only configuration](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features) Mount input documents read-only and persist the database volume across invocations.
 
 ## Upgrading an existing installation
 

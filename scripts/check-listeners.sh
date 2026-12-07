@@ -40,6 +40,8 @@ check_status() {
     actual=$(status "$@")
     [ "$actual" = "$expected" ] || { echo "Expected HTTP $expected, received $actual" >&2; exit 1; }
 }
+check_status 403 --data '' "http://$voice/voice"
+echo 'Voice listener: unsigned webhook rejected (403)'
 check_status 404 "http://$voice/calendar/slots"
 echo 'Voice listener: calendar route absent (404)'
 check_status 401 "http://$calendar/calendar/slots"
