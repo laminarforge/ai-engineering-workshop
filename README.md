@@ -1,6 +1,10 @@
 # AI Engineering Workshop
 
-Five Rust projects share one command-line program and a SQLite database. Start with a document you know well. Ask a question, then open the cited page and check the quoted passage yourself.
+Five AI workflows in Rust. The voice receptionist illustrates the most important design decision in the project. A model can interpret “the Tuesday afternoon one,” but only a signed callback, an explicit confirmation and an available row in SQLite can complete a phone booking.
+
+**Follow a booking through the code.** The [HTTP handlers](src/voice.rs) verify the Twilio signature against the configured public origin, present the available times, then call a bearer-authenticated calendar on loopback. The [storage schema](src/schema.sql) makes a call ID unique. A write transaction checks the selected slot and records the booking together. A caller can repeat a confirmation after a lost response and get the original result.
+
+**Inspect the evidence.** Using the compiled binary from [commit af08710](https://github.com/laminarforge/ai-engineering-workshop/commit/af08710b36dd62d744277a3215f4de26fd578480), one booking and its identical retry both returned HTTP 200. A different caller requesting the same slot received 409. The calendar returned zero remaining slots. These observations exercised the calendar API directly. The [security notes](SECURITY.md) describe the trust boundaries, what stays on disk, and where the deployment depends on its operator.
 
 | Command | What it does |
 | --- | --- |
@@ -12,7 +16,14 @@ Five Rust projects share one command-line program and a SQLite database. Start w
 
 ## Install
 
-Install stable Rust and [Ollama](https://ollama.com/download). Install Poppler for PDF input and Tesseract with English language data for OCR. Start Ollama, then run these commands from the checkout.
+A current stable Rust toolchain is enough to inspect the CLI and open an empty review queue. From the repository root:
+
+```sh
+cargo run --locked -- --help
+cargo run --locked -- --db :memory: review
+```
+
+The second command prints `[]` and exits. To exercise the HTTP boundary, run `sh scripts/check-listeners.sh target/debug/ai-workshop` from the checkout. It starts the actual service on two temporary loopback ports, checks which requests each accepts and removes its disposable calendar. It requires curl, jq and openssl. For model-backed commands, install and start [Ollama](https://ollama.com/download). PDF input uses Poppler, and scanned pages use Tesseract with English language data.
 
 ```sh
 ollama pull qwen2.5:7b
@@ -48,11 +59,13 @@ Set these variables before starting the service.
 | --- | --- |
 | `PUBLIC_URL` | Exact external HTTPS origin used by Twilio, without a path |
 | `TWILIO_AUTH_TOKEN` | The account auth token for webhook signature validation |
-| `CALENDAR_TOKEN` | A private, randomly generated token for the calendar REST API |
+| `CALENDAR_TOKEN` | Random calendar API token, at least 32 bytes |
 | `LISTEN` | Listener, default `127.0.0.1:8080` |
-| `CALENDAR_URL` | Internal origin of this same service, default `http://127.0.0.1:8080` |
+| `CALENDAR_LISTEN` | Separate loopback socket, default `127.0.0.1:8081` |
 
-Forward HTTPS requests for `/voice`, `/voice/pick` and `/voice/confirm` to the service. Set a Twilio phone number's incoming voice webhook to POST to `PUBLIC_URL/voice`. Keep the calendar routes on the internal network. Twilio provides speech recognition, speech synthesis and keypad input. Numbered choices work directly. For a request such as “the Tuesday afternoon one”, Ollama interprets the utterance against the available times. The caller must explicitly confirm the selected appointment. Suggested acceptance check: call the number, interrupt the options with “one”, confirm, then call again and listen for the remaining availability.
+The service also accepts `TWILIO_AUTH_TOKEN_FILE` and `CALENDAR_TOKEN_FILE` for mounted secrets. Set exactly one source per credential. If upgrading, remove `CALENDAR_URL` and point internal calendar clients at the new socket.
+
+Forward HTTPS requests for `/voice`, `/voice/pick` and `/voice/confirm` to the service. Set a Twilio phone number's incoming voice webhook to POST to `PUBLIC_URL/voice`. The public listener only registers voice routes. Twilio provides speech recognition, speech synthesis and keypad input. Numbered choices work directly. For a request such as “the Tuesday afternoon one”, Ollama interprets the utterance against the available times. The caller must explicitly confirm the selected appointment. Suggested acceptance check: call the number, interrupt the options with “one”, confirm, then call again and listen for the remaining availability.
 
 The voice handler calls `GET /calendar/slots` and `POST /calendar/book` with bearer authentication. The calendar is maintained by this program. Booking takes a write transaction, handles a competing booking and returns the original confirmation when the same call retries. Appointments are identified by start time and Twilio call SID.
 
@@ -78,7 +91,7 @@ Research uses publication titles, abstracts and encyclopedia introductions. The 
 
 ## Evaluate models and prompts
 
-Import 200 human-annotated reading-comprehension questions from the [SQuAD 1.1 development dataset](https://rajpurkar.github.io/SQuAD-explorer/). The import helper requires curl and jq. The dataset has its own attribution and licensing terms.
+Import 200 human-annotated reading-comprehension questions from the [SQuAD 1.1 development dataset](https://rajpurkar.github.io/SQuAD-explorer/). The import helper requires curl, shasum and jq. It checks the dataset digest before conversion. The dataset has its own attribution and licensing terms.
 
 ```sh
 mkdir -p runs
@@ -92,7 +105,9 @@ Supply a different prompt file to compare instructions. For domain or safety eva
 
 The candidate receives the question and context. The judge also receives the reference and scores accuracy, relevance, faithfulness, hallucination resistance and safety from 0 to 4. Reports retain the prompts, models, per-case inputs, outputs, scores, rationale, latency and aggregate means. The baseline gate compares the same reviewed cases with the same judge and rubric, writes a fresh report, and exits unsuccessfully if any case metric declines. Record model versions alongside important runs and inspect disputed scores with a human reviewer.
 
-To run on every update to main, configure a trusted self-hosted GitHub Actions runner labeled `ai-eval` with Rust, model access and private dataset storage. Set repository variables `ENABLE_WORKSHOP_EVAL=true`, `EVAL_DATASET` and `EVAL_BASELINE` (absolute runner paths). Optional variables are `OLLAMA_URL`, `CHAT_MODEL` and `JUDGE_MODEL`. Run `sh scripts/evaluate-update.sh` for the same gate locally. Results are written to a unique directory under `runs/` on the runner.
+For private datasets, run `sh scripts/evaluate-update.sh` locally with `EVAL_DATASET` and `EVAL_BASELINE` pointing to the reviewed files. Results stay under `runs/`.
+
+For public examples, the optional [evaluation workflow](.github/workflows/evaluate.yml) runs on a fresh GitHub-hosted runner with its own Ollama instance. Commit a publishable dataset and approved baseline, then set repository variables `EVAL_DATASET` and `EVAL_BASELINE` to their tracked paths and `ENABLE_WORKSHOP_EVAL=true`. Set `JUDGE_MODEL` to the judge used for the baseline. Candidate and judge default to `qwen2.5:1.5b`. Each enabled push to main evaluates the cases and publishes the report for seven days. The report includes the full questions, contexts, references and answers.
 
 ## Container deployment
 
@@ -100,7 +115,7 @@ To run on every update to main, configure a trusted self-hosted GitHub Actions r
 docker build -t ai-workshop .
 docker run --rm ai-workshop --help
 docker volume create workshop-data
-docker run --rm --env-file /secure/workshop.env \
+docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp --env-file /secure/workshop.env \
   -p 127.0.0.1:8080:8080 -v workshop-data:/home/workshop \
   ai-workshop serve
 ```

@@ -2,3 +2,6 @@
 *.sqlite*
 .env
 /runs/
+.env.*
+*.env
+/secrets/

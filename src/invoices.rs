@@ -16,7 +16,11 @@ fn validate(record: &Value) -> Vec<String> {
             issues.push(format!("missing {f}"))
         }
     }
-    if chrono::NaiveDate::parse_from_str(record["date"].as_str().unwrap_or(""), "%Y-%m-%d").is_err()
+    if record["date"]
+        .as_str()
+        .unwrap_or("")
+        .parse::<jiff::civil::Date>()
+        .is_err()
     {
         issues.push("invalid date".into())
     }

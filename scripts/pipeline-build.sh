@@ -12,6 +12,7 @@ binary="$BUILD_OUTPUT_DIR/ai-workshop"
 install -m 700 "$CARGO_TARGET_DIR/release/ai-workshop" "$binary"
 "$binary" --help
 "$binary" --db :memory: review
+TMPDIR="$BUILD_OUTPUT_DIR" sh scripts/check-listeners.sh "$binary"
 digest=$(shasum -a 256 "$binary" | awk '{print $1}')
 version=$("$binary" --version | awk '{print $2}')
 jq -n --arg path "$binary" --arg digest "$digest" --arg version "$version" \

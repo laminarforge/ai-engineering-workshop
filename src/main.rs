@@ -75,7 +75,12 @@ fn setting(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.into())
 }
 fn db(path: &Path) -> Result<Connection> {
-    let c = Connection::open(path)?;
+    use rusqlite::OpenFlags;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let c = Connection::open_with_flags(path, flags)?;
     c.busy_timeout(Duration::from_secs(5))?;
     c.execute_batch(include_str!("schema.sql"))?;
     Ok(c)
@@ -203,6 +208,12 @@ fn print(value: Value) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    // SQLite creates the database and journal itself. Set the process mask
+    // before opening files or starting any threads so both inherit mode 0600.
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077);
+    }
     let a = Args::parse();
     if matches!(a.action, Action::Serve) {
         return voice::serve(a.db);

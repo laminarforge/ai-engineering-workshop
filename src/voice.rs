@@ -7,19 +7,21 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use subtle::ConstantTimeEq;
 
-fn timestamp(d: DateTime<Utc>) -> String {
-    d.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn timestamp(d: Timestamp) -> String {
+    d.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 pub fn add(c: &Connection, s: &str) -> Result<()> {
-    let d = DateTime::parse_from_rfc3339(s)?.with_timezone(&Utc);
-    ensure!(d > Utc::now(), "provide a future appointment");
+    let d = s.parse::<Timestamp>()?;
+    ensure!(d > Timestamp::now(), "provide a future appointment");
     c.execute("INSERT INTO slots(start) VALUES(?)", [timestamp(d)])?;
     Ok(())
 }
@@ -46,7 +48,7 @@ async fn slots(State(a): State<App>, h: HeaderMap) -> Result<Json<Vec<String>>, 
         )
         .map_err(internal)?;
     let rows = stmt
-        .query_map([timestamp(Utc::now())], |r| r.get(0))
+        .query_map([timestamp(Timestamp::now())], |r| r.get(0))
         .map_err(internal)?;
     Ok(Json(
         rows.collect::<rusqlite::Result<_>>().map_err(internal)?,
@@ -57,9 +59,11 @@ fn internal(e: impl std::fmt::Display) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 fn authorize(h: &HeaderMap, a: &App) -> Result<(), StatusCode> {
-    if h.get("Authorization").and_then(|v| v.to_str().ok())
-        == Some(format!("Bearer {}", a.token).as_str())
-    {
+    let token = h
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if token.is_some_and(|v| bool::from(v.as_bytes().ct_eq(a.token.as_bytes()))) {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
@@ -89,7 +93,7 @@ async fn book(
     if tx
         .execute(
             "UPDATE slots SET booked_call=? WHERE start=? AND start>? AND booked_call IS NULL",
-            params![b.sid, b.start, timestamp(Utc::now())],
+            params![b.sid, b.start, timestamp(Timestamp::now())],
         )
         .map_err(internal)?
         != 1
@@ -100,8 +104,9 @@ async fn book(
     Ok(Json(b.start))
 }
 fn say(start: &str) -> Result<String> {
-    Ok(DateTime::parse_from_rfc3339(start)?
-        .format("%A %B %-d at %H:%M UTC")
+    Ok(start
+        .parse::<Timestamp>()?
+        .strftime("%A %B %-d at %H:%M UTC")
         .to_string())
 }
 fn xml(text: &str, action: Option<&str>) -> Response {
@@ -268,7 +273,7 @@ async fn conversation(
         c.execute("UPDATE calls SET pending=? WHERE sid=?", params![s, sid])?;
         let action = format!(
             "/voice/confirm?slot={}",
-            DateTime::parse_from_rfc3339(s)?.timestamp()
+            s.parse::<Timestamp>()?.as_second()
         );
         return Ok(xml(
             &format!(
@@ -279,7 +284,7 @@ async fn conversation(
         ));
     }
     let start = pending.context("no slot selected")?;
-    let expected = format!("slot={}", DateTime::parse_from_rfc3339(&start)?.timestamp());
+    let expected = format!("slot={}", start.parse::<Timestamp>()?.as_second());
     if query != Some(expected.as_str()) {
         return Ok(xml(
             "That selection has changed. Say repeat to hear current availability.",
@@ -315,39 +320,86 @@ async fn conversation(
         None,
     ))
 }
+fn credential(name: &str) -> Result<String> {
+    let value = env::var(name).ok();
+    let file = env::var_os(format!("{name}_FILE"));
+    let secret = match (value, file) {
+        (Some(value), None) => value,
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .with_context(|| format!("read {name}_FILE"))?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned(),
+        _ => anyhow::bail!("set exactly one of {name} or {name}_FILE"),
+    };
+    ensure!(!secret.trim().is_empty(), "{name} is empty");
+    Ok(secret)
+}
+
 pub fn serve(path: PathBuf) -> Result<()> {
-    db(&path)?;
     let addr = setting("LISTEN", "127.0.0.1:8080");
-    let public = env::var("PUBLIC_URL")
-        .context("set PUBLIC_URL to the public HTTPS origin")?
-        .trim_end_matches('/')
-        .to_string();
-    ensure!(public.starts_with("https://"), "PUBLIC_URL requires HTTPS");
-    let token = env::var("CALENDAR_TOKEN").context("set CALENDAR_TOKEN")?;
-    let secret = env::var("TWILIO_AUTH_TOKEN").context("set TWILIO_AUTH_TOKEN")?;
+    let private: SocketAddr = setting("CALENDAR_LISTEN", "127.0.0.1:8081")
+        .parse()
+        .context("invalid CALENDAR_LISTEN")?;
     ensure!(
-        !token.is_empty() && !secret.is_empty(),
-        "empty service credential"
+        private.ip().is_loopback(),
+        "CALENDAR_LISTEN must use a loopback address"
     );
+    ensure!(env::var_os("CALENDAR_URL").is_none(),"replace CALENDAR_URL with CALENDAR_LISTEN; the calendar now uses a separate loopback socket");
+    let public = reqwest::Url::parse(
+        &env::var("PUBLIC_URL").context("set PUBLIC_URL to the public HTTPS origin")?,
+    )?;
+    ensure!(
+        public.scheme() == "https"
+            && public.host().is_some()
+            && public.username().is_empty()
+            && public.password().is_none()
+            && public.path() == "/"
+            && public.query().is_none()
+            && public.fragment().is_none(),
+        "PUBLIC_URL must be an HTTPS origin without credentials, path, query or fragment"
+    );
+    let token = credential("CALENDAR_TOKEN")?;
+    let secret = credential("TWILIO_AUTH_TOKEN")?;
+    ensure!(
+        token.len() >= 32,
+        "CALENDAR_TOKEN must contain at least 32 bytes"
+    );
+    db(&path)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
+        let calendar_listener = tokio::net::TcpListener::bind(private)
+            .await
+            .context("bind private calendar")?;
+        let voice_listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .context("bind voice webhook")?;
         let app = App {
             db: path,
-            public,
+            public: public.origin().ascii_serialization(),
             secret,
             token,
-            calendar: setting("CALENDAR_URL", "http://127.0.0.1:8080"),
+            calendar: format!("http://{}", calendar_listener.local_addr()?),
             http: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(5))
                 .build()?,
         };
-        let router = Router::new()
+        let calendar = Router::new()
             .route("/calendar/slots", get(slots))
             .route("/calendar/book", post(book))
+            .layer(axum::extract::DefaultBodyLimit::max(8192))
+            .with_state(app.clone());
+        let voice = Router::new()
             .route("/voice", post(webhook))
             .route("/voice/pick", post(webhook))
             .route("/voice/confirm", post(webhook))
+            .layer(axum::extract::DefaultBodyLimit::max(16384))
             .with_state(app);
-        axum::serve(tokio::net::TcpListener::bind(addr).await?, router).await?;
+        eprintln!("{}",json!({"event":"listeners_bound","voice":voice_listener.local_addr()?.to_string(),"calendar":calendar_listener.local_addr()?.to_string()}));
+        tokio::try_join!(
+            async { axum::serve(calendar_listener, calendar).await },
+            async { axum::serve(voice_listener, voice).await }
+        )?;
         Ok(())
     })
 }

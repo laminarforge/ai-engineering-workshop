@@ -7,14 +7,43 @@ permissions:
   contents: read
 jobs:
   regression:
-    if: vars.ENABLE_WORKSHOP_EVAL == 'true'
-    runs-on: [self-hosted, ai-eval]
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_WORKSHOP_EVAL == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      ollama:
+        image: ollama/ollama@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
+        ports:
+          - 127.0.0.1:11434:11434
     env:
+      OLLAMA_URL: http://127.0.0.1:11434
       EVAL_DATASET: ${{ vars.EVAL_DATASET }}
       EVAL_BASELINE: ${{ vars.EVAL_BASELINE }}
-      OLLAMA_URL: ${{ vars.OLLAMA_URL }}
-      CHAT_MODEL: ${{ vars.CHAT_MODEL }}
-      JUDGE_MODEL: ${{ vars.JUDGE_MODEL }}
+      CHAT_MODEL: ${{ vars.CHAT_MODEL || 'qwen2.5:1.5b' }}
+      JUDGE_MODEL: ${{ vars.JUDGE_MODEL || 'qwen2.5:1.5b' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check reviewed inputs
+        run: |
+          for path in "$EVAL_DATASET" "$EVAL_BASELINE"; do
+            git --literal-pathspecs ls-files --error-unmatch -- "$path" >/dev/null
+            test -f "$path" && test ! -L "$path"
+          done
+      - name: Prepare local models
+        run: |
+          curl --fail --silent --retry 12 --retry-connrefused "$OLLAMA_URL/api/version"
+          printf '%s\n' "$CHAT_MODEL" "$JUDGE_MODEL" | sort -u | while IFS= read -r model; do
+            jq -n --arg model "$model" '{model:$model,stream:false}' |
+              curl --fail --silent --show-error --max-time 600 -H 'Content-Type: application/json' \
+                --data-binary @- "$OLLAMA_URL/api/pull" | jq -e '.status == "success"'
+          done
       - run: sh scripts/evaluate-update.sh
+      - name: Retain the public evaluation report
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evaluation-report
+          path: runs/update.*/report.json
+          retention-days: 7
