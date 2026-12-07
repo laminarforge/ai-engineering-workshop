@@ -1,4 +1,7 @@
 use super::*;
+use crate::voice_limits::Limits;
+use axum::extract::Request;
+use axum::middleware::{self, Next};
 use axum::{
     extract::{Form, OriginalUri, State},
     http::{HeaderMap, StatusCode},
@@ -14,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
 fn timestamp(d: Timestamp) -> String {
@@ -33,6 +37,7 @@ struct App {
     calendar: String,
     token: String,
     http: reqwest::Client,
+    limits: Arc<Limits>,
 }
 #[derive(Serialize, Deserialize)]
 struct Booking {
@@ -144,6 +149,39 @@ fn signed(a: &App, path: &str, h: &HeaderMap, fields: &BTreeMap<String, String>)
     }
     mac.verify_slice(&sig).is_ok()
 }
+async fn shed_load(State(limits): State<Arc<Limits>>, req: Request, next: Next) -> Response {
+    let initial = req.uri().path() == "/voice";
+    if !limits.accept_request() {
+        if initial {
+            return end_call(true);
+        }
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Ok(_permit) = limits.in_flight.try_acquire() else {
+        if initial {
+            return end_call(true);
+        }
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match tokio::time::timeout(Duration::from_secs(10), next.run(req)).await {
+        Ok(response) => response,
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+
+fn end_call(initial: bool) -> Response {
+    let body = if initial {
+        r#"<Response><Reject reason="busy"/></Response>"#
+    } else {
+        "<Response><Hangup/></Response>"
+    };
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/xml")],
+        body,
+    )
+        .into_response()
+}
+
 async fn webhook(
     State(a): State<App>,
     OriginalUri(uri): OriginalUri,
@@ -156,6 +194,19 @@ async fn webhook(
     let Some(sid) = f.get("CallSid") else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let initial = uri.path() == "/voice";
+    let mut mac = Hmac::<Sha1>::new_from_slice(a.secret.as_bytes()).expect("valid HMAC key");
+    mac.update(b"caller-quota:");
+    mac.update(f.get("From").map(String::as_bytes).unwrap_or(b"unknown"));
+    let caller_key = mac.finalize().into_bytes();
+    match db(&a.db).and_then(|mut c| a.limits.admit(&mut c, sid, &caller_key, initial)) {
+        Ok(true) => {}
+        Ok(false) => return end_call(initial),
+        Err(e) => {
+            eprintln!("voice admission failed: {e}");
+            return end_call(initial);
+        }
+    }
     let input = f
         .get("Digits")
         .filter(|v| !v.is_empty())
@@ -170,15 +221,22 @@ async fn webhook(
         }
     }
 }
-async fn interpret_choice(a: &App, offers: &[String], utterance: &str) -> Option<usize> {
-    if utterance.is_empty() {
+async fn interpret_choice(a: &App, sid: &str, offers: &[String], utterance: &str) -> Option<usize> {
+    if a.limits.models == 0 || utterance.is_empty() || utterance.len() > 256 {
+        return None;
+    }
+    let _permit = a.limits.model_slot.try_acquire().ok()?;
+    if !db(&a.db)
+        .and_then(|mut c| a.limits.reserve_model(&mut c, sid))
+        .unwrap_or(false)
+    {
         return None;
     }
     let endpoint = format!(
         "{}/api/generate",
         setting("OLLAMA_URL", "http://localhost:11434").trim_end_matches('/')
     );
-    let payload = json!({"model":setting("CHAT_MODEL","qwen2.5:7b"),"system":include_str!("../_prompts/slot.txt"),"prompt":json!({"offers":offers,"utterance":utterance}).to_string(),"stream":false,"format":"json","options":{"temperature":0}});
+    let payload = json!({"model":setting("CHAT_MODEL","qwen2.5:7b"),"system":include_str!("../_prompts/slot.txt"),"prompt":json!({"offers":offers,"utterance":utterance}).to_string(),"stream":false,"format":"json","options":{"temperature":0,"num_ctx":1024,"num_predict":16}});
     let response: Value = a
         .http
         .post(endpoint)
@@ -260,7 +318,7 @@ async fn conversation(
             "one" | "first" | "option one" | "1" => 0,
             "two" | "second" | "option two" | "2" => 1,
             "three" | "third" | "option three" | "3" => 2,
-            _ => interpret_choice(a, &offers, input)
+            _ => interpret_choice(a, sid, &offers, input)
                 .await
                 .unwrap_or(usize::MAX),
         };
@@ -374,6 +432,7 @@ pub fn serve(path: PathBuf) -> Result<()> {
             .context("bind voice webhook")?;
         let app = App {
             db: path,
+            limits:Arc::new(Limits::load()?),
             public: public.origin().ascii_serialization(),
             secret,
             token,
@@ -394,6 +453,7 @@ pub fn serve(path: PathBuf) -> Result<()> {
             .route("/voice/pick", post(webhook))
             .route("/voice/confirm", post(webhook))
             .layer(axum::extract::DefaultBodyLimit::max(16384))
+            .layer(middleware::from_fn_with_state(app.limits.clone(),shed_load))
             .with_state(app);
         eprintln!("{}",json!({"event":"listeners_bound","voice":voice_listener.local_addr()?.to_string(),"calendar":calendar_listener.local_addr()?.to_string()}));
         tokio::try_join!(

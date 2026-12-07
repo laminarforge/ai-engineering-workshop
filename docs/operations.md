@@ -51,9 +51,22 @@ Set these variables before starting the service.
 
 The service also accepts `TWILIO_AUTH_TOKEN_FILE` and `CALENDAR_TOKEN_FILE` for mounted secrets. Set exactly one source per credential. If upgrading, remove `CALENDAR_URL` and point internal calendar clients at the new socket.
 
-Forward HTTPS requests for `/voice`, `/voice/pick` and `/voice/confirm` to the service. Set a Twilio phone number's incoming voice webhook to POST to `PUBLIC_URL/voice`. The public listener only registers voice routes. Twilio provides speech recognition, speech synthesis and keypad input. Numbered choices work directly. For a request such as “the Tuesday afternoon one”, Ollama interprets the utterance against the available times. The caller must explicitly confirm the selected appointment. Suggested acceptance check: call the number, interrupt the options with “one”, confirm, then call again and listen for the remaining availability.
+Forward HTTPS requests for `/voice`, `/voice/pick` and `/voice/confirm` to the service. Set a Twilio phone number's incoming voice webhook to POST to `PUBLIC_URL/voice`. The public listener only registers voice routes. Twilio provides speech recognition, speech synthesis and keypad input. Numbered choices work directly. Set a positive inference budget to let Ollama interpret a request such as “the Tuesday afternoon one” against the available times. The caller must explicitly confirm the selected appointment. Suggested acceptance check: call the number, interrupt the options with “one”, confirm, then call again and listen for the remaining availability.
 
 The voice handler calls `GET /calendar/slots` and `POST /calendar/book` with bearer authentication. The calendar is maintained by this program. Booking takes a write transaction, handles a competing booking and returns the original confirmation when the same call retries. Appointments are identified by start time and Twilio call SID.
+
+### Voice usage limits
+
+| Setting | Default | Effect |
+| --- | ---: | --- |
+| `VOICE_MODEL_REQUESTS_PER_DAY` | 0 | Maximum voice-model requests per rolling 24 hours across processes sharing the database. Zero keeps spoken numbers and keypad choices available without sending caller text to a model. |
+| `VOICE_CALLS_PER_DAY` | 50 | Maximum new calls per rolling 24 hours. Zero closes application admission. Restart the service after changing either setting. |
+
+A signed caller number gets five admissions per rolling 24 hours. Each call gets eight callbacks including the initial request. Callbacks expire five minutes after admission. The application stores a keyed digest of the caller number for quota accounting. Caller ID can change or be spoofed, so the global cap applies independently.
+
+The service reserves each model request in SQLite before sending it. Failures and timeouts consume a reservation. Each call gets at most two reservations, only one model request can be in flight per process, and each request has a 256-byte speech limit, a 1,024-token context and a 16-token generation limit. These budgets govern telephone traffic. CLI jobs use the operator's separate model configuration.
+
+To close inbound calling at the provider, remove the number's Voice Request URL and review any fallback routing. An initial TwiML `Reject` can prevent an incoming call from being answered. Calls already answered and speech services can still incur charges. Configure usage alerts and monitor the provider ledger. [Twilio inbound-call controls](https://www.twilio.com/docs/voice/troubleshooting)
 
 ## Process an invoice
 

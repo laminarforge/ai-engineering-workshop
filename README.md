@@ -22,13 +22,13 @@ flowchart LR
     CLI -->|research queries| Sources[Public search providers]
     CLI -->|evaluation results| Report[JSON report]
     Caller --> Twilio -->|signed webhook| Voice[Voice listener]
-    Voice -->|interpret a spoken choice| Model
+    Voice -->|optional spoken-choice inference| Model
     Voice -->|confirmed booking| Calendar[Loopback calendar API]
     Calendar -->|write transaction| DB
     Voice -->|call state| DB
 ```
 
-The CLI opens the database directly. The voice service exposes a webhook listener for Twilio and a separate loopback listener for the bearer-authenticated calendar API. The model can interpret a spoken choice. Booking still requires the caller to confirm the specific time, and the calendar checks availability inside the write transaction.
+The CLI opens the database directly. The voice service exposes a webhook listener for Twilio and a separate loopback listener for the bearer-authenticated calendar API. The model can optional spoken-choice inference. Booking still requires the caller to confirm the specific time, and the calendar checks availability inside the write transaction.
 
 A lost response is a useful example of why the transaction matters. If the caller confirms again after the first request committed, the calendar looks up the call ID and returns the original reservation. A different caller requesting the occupied slot receives HTTP 409. The [booking handler](src/voice.rs) and [SQLite schema](src/schema.sql) implement that behavior. The [security model](SECURITY.md) records the observed results and deployment boundaries.
 
