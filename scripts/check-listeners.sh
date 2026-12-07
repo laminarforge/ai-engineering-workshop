@@ -2,8 +2,8 @@
 # Exercise the two listeners of an installed binary using a disposable calendar.
 set -eu
 umask 077
-binary=${1:-ai-workshop}
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/workshop-listeners.XXXXXXXX")
+binary=${1:-operations-assistant}
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/operations-listeners.XXXXXXXX")
 pid=''
 cleanup() {
     if [ -n "$pid" ]; then

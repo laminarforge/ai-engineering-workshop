@@ -12,7 +12,12 @@ pub fn index(c: &mut Connection, m: &Models, files: &[PathBuf]) -> Result<()> {
                 let end = (start + 180).min(words.len());
                 let body = words[start..end].join(" ");
                 let vector = serde_json::to_string(&m.vector(&body)?)?;
-                chunks.push((page + 1, start, body, vector));
+                chunks.push((
+                    i64::try_from(page + 1)?,
+                    i64::try_from(start)?,
+                    body,
+                    vector,
+                ));
                 if end == words.len() {
                     break;
                 }
@@ -45,7 +50,7 @@ pub fn ask(c: &Connection, m: &Models, q: &str) -> Result<Value> {
         );
         // Ollama's embed endpoint returns unit vectors.
         let score: f64 = vector.iter().zip(&query).map(|(x, y)| x * y).sum();
-        best.push((score,json!({"file":row.get::<_,String>(0)?,"page":row.get::<_,usize>(1)?,"body":row.get::<_,String>(2)?})));
+        best.push((score,json!({"file":row.get::<_,String>(0)?,"page":row.get::<_,i64>(1)?,"body":row.get::<_,String>(2)?})));
         best.sort_by(|a, b| b.0.total_cmp(&a.0));
         best.truncate(6);
     }

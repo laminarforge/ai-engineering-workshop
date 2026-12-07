@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   regression:
-    if: github.ref == 'refs/heads/main' && vars.ENABLE_WORKSHOP_EVAL == 'true'
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_OPERATIONS_EVAL == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     services:

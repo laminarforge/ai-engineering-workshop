@@ -1,7 +1,9 @@
 [package]
-name = "ai-workshop"
+name = "operations-assistant"
 version = "0.1.0"
 edition = "2021"
+description = "Document retrieval, invoice review, research and appointment booking with local model evaluation"
+repository = "https://github.com/laminarforge/operations-assistant"
 
 [dependencies]
 anyhow = "1"

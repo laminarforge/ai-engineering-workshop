@@ -1,5 +1,5 @@
 #!/bin/sh
-# Convert human-annotated SQuAD 1.1 development answers to workshop JSONL.
+# Convert human-annotated SQuAD 1.1 development answers to evaluation JSONL.
 set -eu
 count=${1:-200}
 case "$count" in ''|*[!0-9]*) echo "expected a positive case count" >&2; exit 2;; esac

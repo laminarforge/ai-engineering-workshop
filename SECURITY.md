@@ -21,4 +21,4 @@ On December 7, 2026, a version-by-version OSV query of the revised Cargo lockfil
 
 ## Report a vulnerability
 
-Use [GitHub private vulnerability reporting](https://github.com/laminarforge/ai-engineering-workshop/security/advisories/new). Include the affected commit, configuration and impact. Redact credentials, phone numbers, invoices and customer documents.
+Use [GitHub private vulnerability reporting](https://github.com/laminarforge/operations-assistant/security/advisories/new). Include the affected commit, configuration and impact. Redact credentials, phone numbers, invoices and customer documents.

@@ -22,8 +22,9 @@ use std::{
     about = "Document retrieval, invoice review, research, phone scheduling and model evaluation"
 )]
 struct Args {
-    #[arg(long, env = "WORKSHOP_DB", default_value = "workshop.sqlite")]
-    db: PathBuf,
+    /// SQLite database path. Defaults to operations.sqlite in the current directory.
+    #[arg(long, env = "OPERATIONS_DB")]
+    db: Option<PathBuf>,
     #[command(subcommand)]
     action: Action,
 }
@@ -60,7 +61,7 @@ enum Action {
         #[arg(long)]
         baseline: Option<PathBuf>,
     },
-    /// Open an appointment on the workshop calendar using a timestamp with a UTC offset.
+    /// Open an appointment on the calendar using a timestamp with a UTC offset.
     Slot {
         start: String,
     },
@@ -96,7 +97,7 @@ impl Models {
         Ok(Self {
             client: Client::builder()
                 .timeout(Duration::from_secs(180))
-                .user_agent("ai-engineering-workshop/0.1")
+                .user_agent("operations-assistant/0.1")
                 .build()?,
             url: setting("OLLAMA_URL", "http://localhost:11434"),
             chat: setting("CHAT_MODEL", "qwen2.5:7b"),
@@ -215,10 +216,21 @@ fn main() -> Result<()> {
         libc::umask(0o077);
     }
     let a = Args::parse();
+    let database =
+        a.db.or_else(|| env::var_os("WORKSHOP_DB").map(PathBuf::from))
+            .unwrap_or_else(|| {
+                let current = PathBuf::from("operations.sqlite");
+                let previous = PathBuf::from("workshop.sqlite");
+                if !current.exists() && previous.exists() {
+                    previous
+                } else {
+                    current
+                }
+            });
     if matches!(a.action, Action::Serve) {
-        return voice::serve(a.db);
+        return voice::serve(database);
     }
-    let mut c = db(&a.db)?;
+    let mut c = db(&database)?;
     let m = Models::new()?;
     match a.action {
         Action::Index { files } => documents::index(&mut c, &m, &files),
